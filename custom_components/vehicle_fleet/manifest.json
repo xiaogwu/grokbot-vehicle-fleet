@@ -10,5 +10,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/matthew-rutledge-dev/grokbot-vehicle-fleet/issues",
   "requirements": [],
-  "version": "0.9.11"
+  "version": "0.9.12"
 }

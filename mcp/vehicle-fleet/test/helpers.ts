@@ -26,6 +26,7 @@ export const VEHICLE_COMMANDS = [
   "set_temps", "set_seat_heater", "set_steering_wheel_heater", "set_cabin_overheat_protection", "set_defrost_max",
   "set_sentry_mode", "flash_lights", "honk_horn", "charge_start", "charge_stop", "set_charge_limit",
   "set_charging_amps", "charge_port_door_open", "charge_port_door_close", "share_navigation",
+  "share_navigation_waypoints",
   "trigger_homelink", "window_control", "set_cop_temp", "set_climate_keeper_mode", "set_auto_seat_climate",
   "media_toggle_playback", "media_next_track", "media_prev_track", "media_next_fav", "media_prev_fav",
   "media_volume_up", "media_volume_down", "adjust_volume",

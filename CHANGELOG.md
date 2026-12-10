@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.12
+
+Multi-stop navigation for the MCP server. No Home Assistant command entities added.
+
+MCP:
+- **`share_navigation_waypoints`**. Confirm-gated tool that POSTs Fleet API `navigation_waypoints_request` through your `tesla-http-proxy` with body `{"waypoints":"refId:<id>,refId:<id>,..."}` (same encoding as Home Assistant `tesla_fleet.navigate_to_waypoints` and `tesla-fleet-api`). Pass ordered bare Google Place IDs (`place_ids`; last = final destination). Max 9 stops. No geocoding (would need a Google API key); get IDs from Google's Place ID Finder. Scope `vehicle_cmds`. Respects `TESLA_FLEET_READ_ONLY` / `TESLA_FLEET_DRY_RUN`, never auto-wakes, no retries. Place IDs are never echoed in previews or dry-runs.
+- **Proxy requirement.** Not REST-only: modern cars need the Vehicle Command Protocol via the proxy. Stock tagged `tesla-http-proxy` has no handler yet (same `invalid_command` path as Parental Controls); a confirmed call returns `proxy_too_old` with a waypoints-specific message until the operator deploys a build that implements the command (e.g. [teslamotors/vehicle-command#443](https://github.com/teslamotors/vehicle-command/pull/443)). No unsigned REST fallback.
+- **Docs / skills / tests.** README tool list and counts (74 with commands on, 83 with all opt-ins), BACKLOG, in-car guide and command skills updated. New `test/v093.test.ts` covers encoding (order, repeats, validation), proxy body, echo redaction, dry-run, `proxy_too_old`, and read-only hiding.
+
 ## 0.9.11
 
 Review follow-ups. No new entities, no command tools, no wakes.

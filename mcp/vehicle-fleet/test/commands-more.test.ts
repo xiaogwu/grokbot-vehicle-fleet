@@ -53,6 +53,7 @@ test("every command: exact endpoint + body via the proxy, bearer auth, never dir
 test("every vehicle command: without confirm = preview with zero network; read-only hides and refuses", async () => {
   const extra: Record<string, Record<string, unknown>> = {
     actuate_trunk: { which_trunk: "rear" }, share_navigation: { destination: "1 Example Street" },
+    share_navigation_waypoints: { place_ids: ["ExamplePlaceIdStop", "ExamplePlaceIdEnd"] },
     window_control: { command: "close" }, set_cop_temp: { level: "low" }, set_climate_keeper_mode: { mode: "dog" },
     set_auto_seat_climate: { seat: "driver", on: true }, adjust_volume: { volume: 5 }, trigger_homelink: { lat: 1.5, lon: 2.5 },
   };
@@ -231,6 +232,12 @@ test("dry-run output masks the VIN and never echoes a navigation destination", a
   assert.match(text, /\*\*\*MPLE/);
   const gps = JSON.stringify(body(await c.callTool({ name: "share_navigation", arguments: { lat: 37.1234, lon: -122.5678, ...intent } })));
   assert.ok(!gps.includes("37.1234") && !gps.includes("122.5678"), "coordinates not echoed");
+  const way = JSON.stringify(body(await c.callTool({
+    name: "share_navigation_waypoints",
+    arguments: { place_ids: ["ExamplePlaceIdStop", "ExamplePlaceIdEnd"], ...intent },
+  })));
+  assert.ok(!way.includes("ExamplePlaceIdStop") && !way.includes("ExamplePlaceIdEnd"), "place ids not echoed");
+  assert.ok(!way.includes("refId:"), "refId encoding not echoed in dry-run");
   const warm = JSON.stringify(body(await c.callTool({ name: "climate_warm_up", arguments: intent })));
   assert.ok(!warm.includes(VIN));
   assert.equal(calls.length, 0);

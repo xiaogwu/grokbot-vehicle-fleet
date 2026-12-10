@@ -8,7 +8,7 @@
  * (never auto-wake) -> virtual key paired (fleet_status, cached) -> POST via
  * proxy -> map result. No automatic retry; timeouts return "state unknown".
  */
-import { FleetApiError, LocalRefusal, noopMessage, normalizeCommandReason, PROXY_NEWER_THAN_V041_COMMANDS, PROXY_TOO_OLD_MESSAGE, REJECTION_REASON_TEXT } from "../errors.js";
+import { FleetApiError, LocalRefusal, noopMessage, normalizeCommandReason, PROXY_NEWER_THAN_V041_COMMANDS, proxyTooOldHint, proxyTooOldMessage, REJECTION_REASON_TEXT } from "../errors.js";
 import { COMMAND_REQUEST_ERRORS } from "../http.js";
 import { maskVin } from "../redact.js";
 import type { ToolArgs, ToolContext } from "../context.js";
@@ -104,6 +104,43 @@ const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 /** navigation_request share body (Fleet API share format). */
 export function shareBody(text: string): Record<string, unknown> {
   return { type: "share_ext_content_raw", locale: "en-US", timestamp_ms: String(Date.now()), value: { "android.intent.extra.TEXT": text } };
+}
+
+/**
+ * Multi-stop navigation via navigation_waypoints_request. Same encoding as Home Assistant's
+ * tesla_fleet.navigate_to_waypoints / tesla-fleet-api: bare Google Place IDs joined as
+ * "refId:<id>,refId:<id>,..." (last id = final destination). Place IDs must not contain
+ * whitespace, commas or colons (so a caller-supplied "refId:" prefix is refused). Cap matches
+ * community reports that more than nine unique stops are unreliable; no geocoding (would need a
+ * Google API key). Obtain IDs with Google's Place ID Finder; this tool does not look them up.
+ */
+export const MAX_NAVIGATION_WAYPOINTS = 9;
+export const MAX_PLACE_ID_LENGTH = 1024;
+/** Same character class as HA core: `^[^\s,:]+\Z` (no whitespace, comma, or colon). */
+const PLACE_ID_RE = /^[^\s,:]+$/;
+
+/** Validate and encode place_ids for navigation_waypoints_request. Place IDs are never returned. */
+export function encodeNavigationWaypoints(placeIds: unknown): { waypoints: string; stopCount: number } {
+  if (!Array.isArray(placeIds) || placeIds.length === 0) {
+    bad("place_ids must be a nonempty list of Google Place IDs (last is the final destination)");
+  }
+  if (placeIds.length > MAX_NAVIGATION_WAYPOINTS) {
+    bad(`place_ids supports at most ${MAX_NAVIGATION_WAYPOINTS} stops (community reports more unique stops are unreliable)`);
+  }
+  const ids: string[] = [];
+  for (let i = 0; i < placeIds.length; i++) {
+    const raw = placeIds[i];
+    if (typeof raw !== "string") bad(`place_ids[${i}] must be a string Google Place ID`);
+    const id = raw.trim();
+    if (!id) bad(`place_ids[${i}] must be a nonempty Google Place ID`);
+    if (id !== raw) bad(`place_ids[${i}] must not have leading or trailing whitespace`);
+    if (id.length > MAX_PLACE_ID_LENGTH) bad(`place_ids[${i}] is too long (max ${MAX_PLACE_ID_LENGTH} characters)`);
+    if (!PLACE_ID_RE.test(id)) {
+      bad(`place_ids[${i}] must be a bare Google Place ID (no spaces, commas, or colons; do not include a refId: prefix)`);
+    }
+    ids.push(id);
+  }
+  return { waypoints: ids.map((id) => `refId:${id}`).join(","), stopCount: ids.length };
 }
 
 /**
@@ -302,7 +339,7 @@ const SPECS: CommandSpec[] = [
   },
   {
     name: "share_navigation", endpoint: "navigation_request", scope: "vehicle_cmds", readBack: "get_vehicle_state",
-    description: "Send a destination to the vehicle's navigation: either an address/place text, or lat+lon. Both go through navigation_request, sent straight to the Fleet API (Tesla's tesla-http-proxy marks it REST-only); coordinates are shared as the text \"lat,lon\" for the car's navigation to resolve (not field-tested yet: ask the person whether the car showed the place). Pass one or the other; both is refused.",
+    description: "Send a destination to the vehicle's navigation: either an address/place text, or lat+lon. Both go through navigation_request, sent straight to the Fleet API (Tesla's tesla-http-proxy marks it REST-only); coordinates are shared as the text \"lat,lon\" for the car's navigation to resolve (not field-tested yet: ask the person whether the car showed the place). Pass one or the other; both is refused. For a multi-stop trip use share_navigation_waypoints with Google Place IDs.",
     properties: {
       destination: { type: "string", description: "Address or place name." },
       lat: { type: "number", description: "Latitude (-90 to 90). Pass with lon instead of destination." },
@@ -323,6 +360,32 @@ const SPECS: CommandSpec[] = [
         shown = "[address text, not echoed]";
       }
       return { body: shareBody(text), preview: { destination: shown } };
+    },
+  },
+  {
+    name: "share_navigation_waypoints", endpoint: "navigation_waypoints_request", scope: "vehicle_cmds", readBack: "get_vehicle_state",
+    description: `Send an ordered multi-stop trip to the vehicle's navigation (Fleet API navigation_waypoints_request). Pass place_ids: bare Google Place IDs in travel order (last = final destination; earlier = intermediate stops). Same encoding as Home Assistant tesla_fleet.navigate_to_waypoints: the body is waypoints="refId:<id>,refId:<id>,...". Not addresses, coordinates or map links (no geocoding here; get IDs from Google's Place ID Finder). Max ${MAX_NAVIGATION_WAYPOINTS} stops. Signed via your tesla-http-proxy; stock tagged proxies have no handler yet (proxy_too_old until the operator deploys a build that implements the command, e.g. vehicle-command PR #443). Place IDs are never echoed.`,
+    properties: {
+      place_ids: {
+        type: "array",
+        items: { type: "string" },
+        minItems: 1,
+        maxItems: MAX_NAVIGATION_WAYPOINTS,
+        description: `Bare Google Place IDs in travel order (1-${MAX_NAVIGATION_WAYPOINTS}). No refId: prefix. Last is the final destination.`,
+      },
+    },
+    required: ["place_ids"],
+    notes: [
+      "Needs a tesla-http-proxy that implements navigation_waypoints_request (stock tagged releases answer invalid_command / proxy_too_old). Not REST-only: modern cars need the Vehicle Command Protocol via the proxy.",
+      "Caller supplies Google Place IDs; this tool does not geocode addresses or coordinates (that would need a Google API key).",
+      "Community reports: keep to about nine unique stops; the driver may still need to tap Start on the car screen.",
+    ],
+    build: (a) => {
+      const { waypoints, stopCount } = encodeNavigationWaypoints(a.place_ids);
+      return {
+        body: { waypoints },
+        preview: { body: { waypoints: `[${stopCount} Google Place ID${stopCount === 1 ? "" : "s"}, not echoed]`, stopCount } },
+      };
     },
   },
   {
@@ -676,8 +739,8 @@ export async function runVehicle(args: ToolArgs, ctx: ToolContext, o: SendOpts):
         // The proxy refused before anything reached the car: say so, and say what to do.
         return {
           ok: false, ...(done.length ? { sent: "partial", failedStepSent: false } : { sent: false }), command: o.name, vinLast4: vin.slice(-4), code: "proxy_too_old",
-          error: PROXY_TOO_OLD_MESSAGE,
-          hint: "Ask the operator to deploy a tesla-http-proxy release newer than v0.4.1 once Tesla tags one. This plugin does not fall back to an unsigned request.",
+          error: proxyTooOldMessage(s.endpoint),
+          hint: proxyTooOldHint(s.endpoint),
           ...(multi ? { failedStep: s.endpoint, completedSteps: done } : {}),
         };
       }

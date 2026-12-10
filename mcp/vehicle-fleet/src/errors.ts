@@ -197,8 +197,10 @@ export function noopMessage(endpoint: string, reason: string): string | undefine
 }
 
 /**
- * Commands the stock tesla-http-proxy up to v0.4.1 does not know (they are only on vehicle-command
- * main so far). An old proxy answers 400 invalid_command / "command not implemented" for them.
+ * Commands the stock tesla-http-proxy up to v0.4.1 (and current tagged releases) do not know.
+ * An old proxy answers 400 invalid_command / "command not implemented" for them. Parental Controls
+ * are only on vehicle-command main so far; navigation_waypoints_request needs a proxy that
+ * implements that handler (e.g. teslamotors/vehicle-command PR #443 or a release that includes it).
  */
 export const PROXY_NEWER_THAN_V041_COMMANDS: ReadonlySet<string> = new Set([
   "parental_controls_activate",
@@ -206,7 +208,23 @@ export const PROXY_NEWER_THAN_V041_COMMANDS: ReadonlySet<string> = new Set([
   "parental_controls_enable_setting",
   "parental_controls_set_speed_limit",
   "parental_controls_clear_pin_admin",
+  "navigation_waypoints_request",
 ]);
 
 export const PROXY_TOO_OLD_MESSAGE =
   "Your tesla-http-proxy does not support this command: it needs a release newer than v0.4.1 (Parental Controls are only in Tesla's unreleased vehicle-command code so far). Nothing was executed.";
+
+/** Clear proxy_too_old copy for a specific endpoint (Parental Controls vs waypoints). */
+export function proxyTooOldMessage(endpoint: string): string {
+  if (endpoint === "navigation_waypoints_request") {
+    return "Your tesla-http-proxy does not support navigation_waypoints_request: it needs a build that implements that command (for example teslamotors/vehicle-command PR #443 or a release that includes it). Nothing was executed.";
+  }
+  return PROXY_TOO_OLD_MESSAGE;
+}
+
+export function proxyTooOldHint(endpoint: string): string {
+  if (endpoint === "navigation_waypoints_request") {
+    return "Ask the operator to deploy a tesla-http-proxy that handles navigation_waypoints_request. This plugin does not fall back to an unsigned request.";
+  }
+  return "Ask the operator to deploy a tesla-http-proxy release newer than v0.4.1 once Tesla tags one. This plugin does not fall back to an unsigned request.";
+}
