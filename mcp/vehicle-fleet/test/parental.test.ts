@@ -345,7 +345,7 @@ test("proxy v0.4.1 or older (invalid_command / command not implemented): clear p
   }
 });
 
-test("other tools' invalid_command stays the generic error (proxy_too_old is Parental Controls only)", async () => {
+test("other tools' invalid_command stays the generic error (proxy_too_old is only for Parental Controls and waypoints)", async () => {
   const route: Route = () => ({ status: 400, body: { response: null, error: "invalid_command", error_description: "" } });
   const { ctx } = setup(baseEnv(ON), cmd("door_lock", route));
   const res = await (await connect(ctx)).callTool({ name: "door_lock", arguments: { vin: VIN, ...intent } });

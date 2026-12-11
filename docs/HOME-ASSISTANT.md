@@ -1,4 +1,4 @@
-# Home Assistant integration: `vehicle_fleet` (0.9.11)
+# Home Assistant integration: `vehicle_fleet` (0.9.12)
 
 A Home Assistant custom integration in `custom_components/vehicle_fleet/`. Display name: **Vehicle Fleet**. Works with Tesla vehicles through the official Fleet API, using your own developer application. It is a separate Python package and shares no runtime code with the Node MCP server in `mcp/vehicle-fleet/`; the two share only the version number.
 

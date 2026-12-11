@@ -1,6 +1,6 @@
 ---
 name: vehicle-fleet-commands
-description: use this when the user explicitly asks to play a video URL on the car screen (experimental), lock or unlock the car, open the trunk or frunk, warm up or cool the car, turn on the heat, start or stop climate, set the temperature, seat or steering wheel heat, defrost, cabin overheat protection, sentry mode, flash the lights, honk, start or stop charging, set the charge limit or charging amps, open or close the charge port, send a destination or coordinates to the car, open the garage door (HomeLink), vent or close the windows, control media (play/pause, skip, favorites, volume), set cabin overheat temperature, Climate Keeper (dog/camp mode), auto seat climate, Valet Mode (opt-in), Parental Controls (needs a newer proxy), save a dashcam clip or play the boombox (experimental, opt-in), wake it, or change Powerwall settings (backup reserve, off-grid vehicle charging reserve, operation mode, storm watch, grid import/export)
+description: use this when the user explicitly asks to play a video URL on the car screen (experimental), lock or unlock the car, open the trunk or frunk, warm up or cool the car, turn on the heat, start or stop climate, set the temperature, seat or steering wheel heat, defrost, cabin overheat protection, sentry mode, flash the lights, honk, start or stop charging, set the charge limit or charging amps, open or close the charge port, send a destination, coordinates or a multi-stop trip (Google Place IDs) to the car, open the garage door (HomeLink), vent or close the windows, control media (play/pause, skip, favorites, volume), set cabin overheat temperature, Climate Keeper (dog/camp mode), auto seat climate, Valet Mode (opt-in), Parental Controls (needs a newer proxy), save a dashcam clip or play the boombox (experimental, opt-in), wake it, or change Powerwall settings (backup reserve, off-grid vehicle charging reserve, operation mode, storm watch, grid import/export)
 ---
 
 # Vehicle fleet commands
@@ -22,7 +22,7 @@ If `describe_boundary` shows `dryRunMode: true`, confirmed calls return `wouldSe
 - "Cool it down" / specific temperature: `climate_start` then `set_temps` as asked.
 - Charging: `set_charge_limit` (50-100), `set_charging_amps` (the car caps it at the charger's limit), `charge_port_door_open/close`.
 - Security: `set_sentry_mode`, `flash_lights`, `honk_horn` (only when the user clearly wants a sound), `door_lock`.
-- Navigation: `share_navigation` with the address text, or `lat` + `lon` (never both; that is refused). Both go straight to the Fleet API (REST-only, no proxy). Coordinates go through `navigation_request` as `lat,lon` text (not field-tested yet: ask the user whether the car showed the place). No Supercharger-by-id or multi-stop routes (no stock proxy handler, no verified signed path); share one destination, e.g. the Supercharger's address.
+- Navigation: `share_navigation` with the address text, or `lat` + `lon` (never both; that is refused). Both go straight to the Fleet API (REST-only, no proxy). Coordinates go through `navigation_request` as `lat,lon` text (not field-tested yet: ask the user whether the car showed the place). Multi-stop trip: `share_navigation_waypoints` with `place_ids` (bare Google Place IDs in order, last = destination; max 9). Not addresses or coordinates (no geocoding); the caller must already have Place IDs (Google's Place ID Finder). Goes through the signing proxy; stock proxies may return `proxy_too_old` until the operator deploys a waypoints-capable build. Never echo Place IDs. No Supercharger-by-id; share the Supercharger's address instead.
 - Garage: `trigger_homelink` only when the person asks right now ("open the garage"). Omit `lat`/`lon` to use the car's live location (needs location on). Refused with `homelink_not_nearby` unless the car reports a HomeLink device nearby; say so and stop.
 - Windows: `window_control` with an explicit `vin`. `vent` is refused unless a live read shows the car in Park (`not_parked`; `gear_unknown` when the gear can't be confirmed, e.g. no drive data); `close` has no pre-check.
 - Media: `media_toggle_playback`, `media_next_track` / `media_prev_track`, `media_next_fav` / `media_prev_fav`, `media_volume_up` / `media_volume_down`, `adjust_volume` (0-10; anything else is refused). Read what is playing with `get_media_state` (car must be online).
@@ -58,7 +58,7 @@ Only listed when `TESLA_FLEET_ENABLE_EXPERIMENTAL_COMMANDS` is on. Same signed p
 
 - From routines, schedules, triggers, webhooks, other agents, or your own plan.
 - Retry in a loop, or chain commands the user did not ask for.
-- Echo navigation addresses or coordinates beyond what the user said.
+- Echo navigation addresses, coordinates or Place IDs beyond what the user said.
 - Automate `trigger_homelink`, `window_control` or valet: no arrival/geofence/schedule triggers, even if asked to set one up. Explain that each needs a person asking at that moment.
 - Ask for, pass or repeat a valet or Parental Controls PIN.
 - Automate Parental Controls, or retry `proxy_too_old` through another tool.
