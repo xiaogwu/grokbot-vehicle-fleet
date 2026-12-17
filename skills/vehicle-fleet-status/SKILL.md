@@ -17,7 +17,7 @@ Read tools need no confirm and never wake the car.
 
 ## Notes
 
-- `get_media_state` and `get_schedules` are live-only (cached data has neither): the car must be online; otherwise say so. Schedules are read-only here (no schedule changes); schedule locations are not shown.
+- `get_media_state` and `get_schedules` are live-only (cached data has neither): the car must be online; otherwise say so. `get_schedules` itself is read-only (schedule locations are not shown); to create/update/remove a preconditioning schedule use the confirm-gated tools in skill vehicle-fleet-commands.
 - `get_climate` also has steering wheel heat level/auto, auto seat climate and the cabin overheat activation temperature.
 - Tire pressures come in bar; the tool adds psi. Mention soft/hard warnings if present.
 - Closure codes: `0` = closed; anything else = open.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.13
+
+In-car preconditioning schedule create/update and remove for the MCP server. No Home Assistant command entities added.
+
+MCP:
+- **`add_precondition_schedule`**. Confirm-gated tool that POSTs Fleet API `add_precondition_schedule` through your `tesla-http-proxy` (scope `vehicle_cmds`). Required: `days_of_week`, `enabled`, `lat`, `lon`, and either `precondition_time` (minutes after midnight, car local) or `departure` (HH:MM, same as `get_schedules`). Optional: `one_time`, `id` (omit to create; pass an existing id to update), `name` (stock proxy may ignore name). `days_of_week` accepts `"All"` / `"Weekdays"`, a comma-separated or list of day names (Tue/Thu normalised to Tues/Thurs for the proxy's `getDays` map), or the bitmask integer from `get_schedules`. Coordinates are required and never echoed. Respects `TESLA_FLEET_READ_ONLY` / `TESLA_FLEET_DRY_RUN`, never auto-wakes, no retries. Read back with `get_schedules`.
+- **`remove_precondition_schedule`**. Confirm-gated tool that POSTs `remove_precondition_schedule` with `{ id }` (from `get_schedules`). Same gates as other signed vehicle commands.
+- **Docs / skills / tests.** README tool list and counts (76 with commands on, 85 with all opt-ins), BACKLOG, in-car guide and command/status skills updated. `get_schedules` description no longer claims schedules are never changed. New `test/v094.test.ts` covers encoding, dry-run coordinate redaction, validation, send path, and error handling.
+
 ## 0.9.12
 
 Multi-stop navigation for the MCP server. No Home Assistant command entities added.
