@@ -56,6 +56,8 @@ test("every vehicle command: without confirm = preview with zero network; read-o
     share_navigation_waypoints: { place_ids: ["ExamplePlaceIdStop", "ExamplePlaceIdEnd"] },
     window_control: { command: "close" }, set_cop_temp: { level: "low" }, set_climate_keeper_mode: { mode: "dog" },
     set_auto_seat_climate: { seat: "driver", on: true }, adjust_volume: { volume: 5 }, trigger_homelink: { lat: 1.5, lon: 2.5 },
+    add_precondition_schedule: { days_of_week: "Weekdays", enabled: true, lat: 1.5, lon: 2.5, precondition_time: 420 },
+    remove_precondition_schedule: { id: 42 },
   };
   const argsFor = (n: string) => CASES.find((c) => c[0] === n)?.[1] ?? extra[n] ?? {};
   {

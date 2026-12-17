@@ -165,6 +165,141 @@ export const AUTO_SEAT: Record<string, number> = { driver: 1, passenger: 2 };
 export const MIN_VOLUME = 0;
 export const MAX_VOLUME = 10;
 
+/** Minutes after midnight (car local time), matching get_schedules / Fleet API. */
+export const MIN_PRECONDITION_TIME = 0;
+export const MAX_PRECONDITION_TIME = 24 * 60 - 1;
+/** Schedule display name length (protobuf string; community clients cap near 64). */
+export const MAX_SCHEDULE_NAME_LENGTH = 64;
+
+/** Schedule names may not contain control characters (newlines, tabs, NUL, DEL). */
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+const ALL_DAYS_MASK = 127;
+const WEEKDAYS_MASK = 62;
+
+/**
+ * Day tokens accepted for add_precondition_schedule and their bit values, matching
+ * extract.daysOf and the stock tesla-http-proxy getDays map (Sun=1 … Sat=64; All=127;
+ * Weekdays=62). A Map, so prototype keys such as "constructor" are not day names.
+ */
+const DAY_TOKEN_BITS: ReadonlyMap<string, number> = new Map([
+  ["sun", 1], ["sunday", 1],
+  ["mon", 2], ["monday", 2],
+  ["tue", 4], ["tues", 4], ["tuesday", 4],
+  ["wed", 8], ["wednesday", 8],
+  ["thu", 16], ["thurs", 16], ["thursday", 16],
+  ["fri", 32], ["friday", 32],
+  ["sat", 64], ["saturday", 64],
+  ["all", ALL_DAYS_MASK],
+  ["weekdays", WEEKDAYS_MASK],
+]);
+/** Proxy day names (Tues/Thurs, not Tue/Thu: the proxy's getDays has no Tue/Thu keys). */
+const DAY_BITS_TO_PROXY: Array<[number, string]> = [
+  [1, "Sun"], [2, "Mon"], [4, "Tues"], [8, "Wed"], [16, "Thurs"], [32, "Fri"], [64, "Sat"],
+];
+
+function daysMaskToProxy(mask: number): string {
+  if (mask === ALL_DAYS_MASK) return "All";
+  if (mask === WEEKDAYS_MASK) return "Weekdays";
+  return DAY_BITS_TO_PROXY.filter(([b]) => (mask & b) !== 0).map(([, d]) => d).join(",");
+}
+
+/**
+ * Encode days_of_week for tesla-http-proxy: a string ("All", "Weekdays", or comma-joined
+ * day names). Accepts that string, an array of day names (as get_schedules returns in
+ * `days`), or the bitmask number get_schedules returns as `days_of_week`. Tokens are
+ * OR-ed into one bitmask, so "Weekdays,Sat" keeps Saturday.
+ */
+export function encodeDaysOfWeek(v: unknown): string {
+  if (typeof v === "number") {
+    if (!Number.isInteger(v) || v < 1 || v > ALL_DAYS_MASK) bad("days_of_week bitmask must be an integer from 1 to 127");
+    return daysMaskToProxy(v);
+  }
+  const tokens: string[] = [];
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (!s) bad("days_of_week must be All, Weekdays, or a comma-separated list of day names");
+    for (const part of s.split(",")) {
+      const t = part.trim();
+      if (!t) bad("days_of_week has an empty day name");
+      tokens.push(t);
+    }
+  } else if (Array.isArray(v)) {
+    if (v.length === 0) bad("days_of_week must be a nonempty list of day names");
+    for (let i = 0; i < v.length; i++) {
+      if (typeof v[i] !== "string" || !(v[i] as string).trim()) bad(`days_of_week[${i}] must be a nonempty day name`);
+      tokens.push((v[i] as string).trim());
+    }
+  } else {
+    bad("days_of_week must be a day-name string, a list of day names, or a bitmask integer");
+  }
+  let mask = 0;
+  for (const raw of tokens) {
+    const bits = DAY_TOKEN_BITS.get(raw.toLowerCase());
+    if (bits === undefined) bad(`days_of_week has unrecognized day name "${raw}" (use Sun–Sat, All, or Weekdays)`);
+    mask |= bits;
+  }
+  return daysMaskToProxy(mask);
+}
+
+/** HH:MM (car local) → minutes after midnight, matching get_schedules `departure`. */
+export function departureToMinutes(v: unknown): number {
+  if (typeof v !== "string" || !v.trim()) bad("departure must be an HH:MM time string (car local time)");
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(v.trim());
+  if (!m) bad("departure must be HH:MM (00:00–23:59, car local time)");
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/**
+ * Resolve precondition_time (minutes) or departure (HH:MM from get_schedules). Exactly one.
+ */
+export function resolvePreconditionTime(a: ToolArgs): number {
+  const hasMin = a.precondition_time !== undefined;
+  const hasDep = a.departure !== undefined;
+  if (hasMin && hasDep) bad("pass either precondition_time (minutes) or departure (HH:MM), not both");
+  if (!hasMin && !hasDep) bad("pass precondition_time (minutes after midnight) or departure (HH:MM)");
+  if (hasDep) return departureToMinutes(a.departure);
+  return int(a.precondition_time, "precondition_time", MIN_PRECONDITION_TIME, MAX_PRECONDITION_TIME);
+}
+
+/**
+ * Optional schedule name for add_precondition_schedule. Forwarded for proxies that read it;
+ * the stock tesla-http-proxy (v0.2.1 through v0.4.1) never sets Name, so the car drops it.
+ */
+export function optionalScheduleName(a: ToolArgs): string | undefined {
+  if (a.name === undefined) return undefined;
+  if (typeof a.name !== "string") bad("name must be a string");
+  if (CONTROL_CHARS_RE.test(a.name)) bad("name must not contain control characters or newlines");
+  const n = a.name.trim();
+  if (!n) bad("name must be nonempty when provided");
+  if (n !== a.name) bad("name must not have leading or trailing whitespace");
+  if (n.length > MAX_SCHEDULE_NAME_LENGTH) bad(`name is too long (max ${MAX_SCHEDULE_NAME_LENGTH} characters)`);
+  return n;
+}
+
+/**
+ * Build add_precondition_schedule body; lat/lon are never put in preview.body. The stock proxy
+ * builds a whole new schedule from the request, so an update by id replaces every field.
+ */
+export function buildAddPreconditionSchedule(a: ToolArgs): { body: Record<string, unknown>; preview: Record<string, unknown> } {
+  const { lat, lon } = coords(a);
+  const days_of_week = encodeDaysOfWeek(a.days_of_week);
+  const precondition_time = resolvePreconditionTime(a);
+  const enabled = bool(a.enabled, "enabled");
+  const body: Record<string, unknown> = { days_of_week, enabled, lat, lon, precondition_time };
+  if (a.one_time !== undefined) body.one_time = bool(a.one_time, "one_time");
+  if (a.id !== undefined) body.id = int(a.id, "id", 1, Number.MAX_SAFE_INTEGER);
+  const name = optionalScheduleName(a);
+  if (name !== undefined) body.name = name;
+  const previewBody: Record<string, unknown> = {
+    days_of_week, enabled, lat: "[coordinates, not echoed]", lon: "[coordinates, not echoed]", precondition_time,
+  };
+  if (body.one_time !== undefined) previewBody.one_time = body.one_time;
+  if (body.id !== undefined) previewBody.id = body.id;
+  if (body.name !== undefined) previewBody.name = body.name;
+  return { body, preview: { body: previewBody } };
+}
+
 /**
  * Gear check for vent (fails closed). "parked" only when drive_state is present and either
  * shift_state === "P", or shift_state is explicitly null AND speed is 0 or null (a parked car
@@ -507,6 +642,42 @@ const SPECS: CommandSpec[] = [
       if (v < MIN_VOLUME || v > MAX_VOLUME) bad(`volume must be from ${MIN_VOLUME} to ${MAX_VOLUME}`);
       return { body: { volume: v } };
     },
+  },
+  {
+    name: "add_precondition_schedule", endpoint: "add_precondition_schedule", scope: "vehicle_cmds", readBack: "get_schedules",
+    description: "Create or update an in-car preconditioning (departure) schedule, like the Tesla app Schedule screen. Needs tesla-http-proxy v0.2.1 or newer. Required: days_of_week, enabled, lat, lon, and either precondition_time (minutes after midnight, car local) or departure (HH:MM, same as get_schedules). Optional: one_time, id (omit to create; pass an existing id from get_schedules to update), name. Updating by id REPLACES the whole schedule: pass every field again; ask the person for the schedule's location (get_schedules does not return it; never substitute the car's current position); pass one_time explicitly (omitted = false). The stock proxy drops name (the car keeps no name you send). lat/lon are the schedule's location (the car only runs it nearby); previews and dry-runs never echo them. Only when the person asks to set or change a schedule now — never from a routine, geofence or an agent's own plan.",
+    properties: {
+      days_of_week: {
+        description: 'Days the schedule runs: "All", "Weekdays", a comma-separated list (e.g. "Mon,Wed" or "Weekdays,Sat"), a list of day names as get_schedules returns in `days`, or the bitmask integer from get_schedules `days_of_week` (Sun=1 … Sat=64). Tokens are combined.',
+        oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "integer", minimum: 1, maximum: 127 }],
+      },
+      enabled: { type: "boolean", description: "Whether the schedule is considered for execution." },
+      lat: { type: "number", minimum: -90, maximum: 90, description: "Latitude of the schedule location. Required, also on an update (ask the person; never the car's current position). Not echoed in previews or dry-runs." },
+      lon: { type: "number", minimum: -180, maximum: 180, description: "Longitude of the schedule location. Required, also on an update. Not echoed in previews or dry-runs." },
+      precondition_time: { type: "integer", minimum: MIN_PRECONDITION_TIME, maximum: MAX_PRECONDITION_TIME, description: "Minutes after midnight (0–1439) when preconditioning should finish (car local time). Pass this or departure, not both." },
+      departure: { type: "string", description: 'Departure time as HH:MM (car local), matching get_schedules. Pass this or precondition_time, not both.' },
+      one_time: { type: "boolean", description: "When true, run once then clear. Omitted = false, also on an update by id, so pass it explicitly when updating a one-time schedule." },
+      id: { type: "integer", minimum: 1, description: "Existing schedule id from get_schedules to update (replaces that whole schedule). Omit to create (the proxy assigns an id)." },
+      name: { type: "string", minLength: 1, maxLength: MAX_SCHEDULE_NAME_LENGTH, description: "Optional display name, no control characters. The stock tesla-http-proxy drops it (never sets the schedule name); only a proxy that reads name forwards it." },
+    },
+    required: ["days_of_week", "enabled", "lat", "lon"],
+    notes: [
+      "days_of_week is sent as a string the stock tesla-http-proxy getDays parser accepts (All, Weekdays, or comma-joined day names; Tue/Thu become Tues/Thurs).",
+      "Time is always sent as precondition_time in minutes; departure HH:MM is converted locally.",
+      "Update by id replaces the whole schedule: location from the person (not the car's current position), one_time explicit (omitted = false). The stock proxy drops name.",
+      "Coordinates are required and not echoed in previews or dry-runs. Read schedules back with get_schedules (locations stay omitted there).",
+      "Needs tesla-http-proxy v0.2.1 or newer (teslamotors/vehicle-command PR #305).",
+    ],
+    build: (a) => buildAddPreconditionSchedule(a),
+  },
+  {
+    name: "remove_precondition_schedule", endpoint: "remove_precondition_schedule", scope: "vehicle_cmds", readBack: "get_schedules",
+    description: "Remove an in-car preconditioning (departure) schedule by id (from get_schedules). Needs tesla-http-proxy v0.2.1 or newer. Only when the person asks to remove a schedule now — never from a routine or an agent's own plan.",
+    properties: {
+      id: { type: "integer", minimum: 1, description: "Schedule id from get_schedules preconditionSchedules[].id." },
+    },
+    required: ["id"],
+    build: (a) => ({ body: { id: int(a.id, "id", 1, Number.MAX_SAFE_INTEGER) } }),
   },
 ];
 

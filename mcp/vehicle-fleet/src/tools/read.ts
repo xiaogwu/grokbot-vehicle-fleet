@@ -243,7 +243,7 @@ export const READ_TOOLS: ToolDef[] = [
     kind: "read",
     tool: {
       name: "get_schedules",
-      description: "Charge schedules and preconditioning (departure) schedules saved in the car: name, days, start/end or departure time (HH:MM, car local time), on/off, one-time. Schedule locations are left out. Read-only: this server never changes schedules. Live only: the vehicle must already be online; one billable data call; never wakes.",
+      description: "Charge schedules and preconditioning (departure) schedules saved in the car: name, days, start/end or departure time (HH:MM, car local time), on/off, one-time. Schedule locations are left out. This tool is read-only; to create or change a preconditioning schedule use add_precondition_schedule / remove_precondition_schedule (confirm-gated). Live only: the vehicle must already be online; one billable data call; never wakes.",
       inputSchema: { type: "object", properties: { ...VIN_PROP } },
     },
     handler: async (args, ctx) => {

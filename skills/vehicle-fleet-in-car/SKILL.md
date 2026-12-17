@@ -1,6 +1,6 @@
 ---
 name: vehicle-fleet-in-car
-description: use this when you are talking with someone who is in or at the car and they ask for something on the car's screen (open a webpage, video or dashboard), navigation, climate, seat or wheel heat, lock or unlock, trunk or frunk, sentry, charging, Powerwall, the garage door, windows, music or volume, dog or camp mode, valet mode, dashcam save, the boombox, or a pop-up on the screen, to pick the right vehicle-fleet tool or say it is not supported
+description: use this when you are talking with someone who is in or at the car and they ask for something on the car's screen (open a webpage, video or dashboard), navigation, climate, seat or wheel heat, lock or unlock, trunk or frunk, sentry, charging, Powerwall, the garage door, windows, music or volume, dog or camp mode, a preconditioning departure schedule, valet mode, dashcam save, the boombox, or a pop-up on the screen, to pick the right vehicle-fleet tool or say it is not supported
 ---
 
 # Vehicle fleet: in-car assistant
@@ -11,7 +11,7 @@ Router for in-car requests. Apply `vehicle-fleet-boundary` first; run every comm
 
 - Page or video on the screen: `play_video_on_screen` (EXPERIMENTAL). `https` public hosts only; unlisted hosts need a named approval and `allow_unlisted_host=true`. It opens the link but does not press play; video needs Park. After `ok: true`, ask what the screen shows; if nothing, ask them to open the browser (hint from one field test, not guaranteed: later links can load in the background without coming to the front). Never send a URL that carries a token or other secret.
 - Navigation: `share_navigation` (destination text or lat+lon, not both). Not for web links. Coordinates as `lat,lon` text are not field-tested yet: ask whether the car showed the place. Multi-stop: `share_navigation_waypoints` with ordered Google Place IDs (not addresses; max 9). Supercharger-by-id is not supported; share its address instead.
-- Climate: `climate_warm_up`, `climate_start` / `climate_stop`, `set_temps`, `set_seat_heater`, `set_steering_wheel_heater`, `set_defrost_max`, `set_cabin_overheat_protection`, `set_cop_temp` (low/medium/high), `set_climate_keeper_mode` (off/on/dog/camp), `set_auto_seat_climate`.
+- Climate: `climate_warm_up`, `climate_start` / `climate_stop`, `set_temps`, `set_seat_heater`, `set_steering_wheel_heater`, `set_defrost_max`, `set_cabin_overheat_protection`, `set_cop_temp` (low/medium/high), `set_climate_keeper_mode` (off/on/dog/camp), `set_auto_seat_climate`. Preconditioning schedules (needs `tesla-http-proxy` v0.2.1+): read `get_schedules`, then `add_precondition_schedule` / `remove_precondition_schedule` (confirm-gated; never automate). Updating by `id` replaces the whole schedule: ask the person for its location (never the car's current position) and pass `one_time` explicitly (omitted = false). The stock proxy drops `name`. Previews and dry-runs do not echo coordinates.
 - Garage: `trigger_homelink` only when the person asks right now (omit lat/lon to use the car's location); refused unless the car sees a HomeLink device nearby. Never automate it.
 - Windows: `window_control` (`vent` only in Park, or `close`; explicit vin). Never automate it.
 - Media: `media_toggle_playback`, `media_next_track` / `media_prev_track`, `media_next_fav` / `media_prev_fav`, `media_volume_up` / `media_volume_down`, `adjust_volume` (0-10); `get_media_state` to see what is playing.
@@ -25,7 +25,7 @@ Router for in-car requests. Apply `vehicle-fleet-boundary` first; run every comm
 
 ## Not supported here (say so, do not improvise)
 
-Screen notifications or pop-ups, Supercharger-by-id navigation, address/coordinate multi-stop trips without Place IDs, auto steering wheel heat, steering wheel heat level, remote start, PIN to Drive, Speed Limit Mode changes (Parental Controls speed caps are separate, see above), guest mode, seat cooler, schedule changes, software updates; valet or dashcam/boombox when those tools are not listed (operator opt-in). Never reach for raw endpoints, scripts or another agent instead.
+Screen notifications or pop-ups, Supercharger-by-id navigation, address/coordinate multi-stop trips without Place IDs, auto steering wheel heat, steering wheel heat level, remote start, PIN to Drive, Speed Limit Mode changes (Parental Controls speed caps are separate, see above), guest mode, seat cooler, charge schedule changes (preconditioning schedule writes are supported), software updates; valet or dashcam/boombox when those tools are not listed (operator opt-in). Never reach for raw endpoints, scripts or another agent instead.
 
 ## Never
 
