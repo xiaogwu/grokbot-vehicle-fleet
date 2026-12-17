@@ -33,8 +33,8 @@ const sentBody = (c: Call) => JSON.parse(c.body ?? "{}") as Record<string, unkno
 const BASE_ADD = {
   days_of_week: "Weekdays",
   enabled: true,
-  lat: 37.386,
-  lon: -122.086,
+  lat: 1.5,
+  lon: 2.5,
   precondition_time: 420,
 };
 
@@ -53,10 +53,14 @@ test("encodeDaysOfWeek: All, Weekdays, lists, bitmask; Tue/Thu → Tues/Thurs fo
   assert.equal(encodeDaysOfWeek(65), "Sun,Sat");
   assert.equal(encodeDaysOfWeek("Tue"), "Tues");
   assert.equal(encodeDaysOfWeek("Thu"), "Thurs");
+  // Weekdays/All are bits, so extra days are kept rather than dropped.
+  assert.equal(encodeDaysOfWeek("Weekdays,Sat"), "Mon,Tues,Wed,Thurs,Fri,Sat");
+  assert.equal(encodeDaysOfWeek(["Weekdays", "Sun", "Sat"]), "All");
+  assert.equal(encodeDaysOfWeek("All,Mon"), "All");
 });
 
-test("encodeDaysOfWeek: refuse empty, unknown, out-of-range bitmask", () => {
-  for (const v of ["", " ", [], "Blursday", 0, 128, -1, 1.5, null, {}, "Mon,"]) {
+test("encodeDaysOfWeek: refuse empty, unknown, prototype keys, out-of-range bitmask", () => {
+  for (const v of ["", " ", [], "Blursday", "constructor", "__proto__", "toString", 0, 128, -1, 1.5, null, {}, "Mon,"]) {
     assertInvalid(() => encodeDaysOfWeek(v));
   }
 });
@@ -85,8 +89,8 @@ test("buildAddPreconditionSchedule: proxy body; coordinates never in preview", (
   assert.deepEqual(b, {
     days_of_week: "Weekdays",
     enabled: true,
-    lat: 37.386,
-    lon: -122.086,
+    lat: 1.5,
+    lon: 2.5,
     precondition_time: 420,
     one_time: true,
     id: 99,
@@ -97,8 +101,8 @@ test("buildAddPreconditionSchedule: proxy body; coordinates never in preview", (
   assert.equal(pb.lon, "[coordinates, not echoed]");
   assert.equal(pb.days_of_week, "Weekdays");
   assert.equal(pb.precondition_time, 420);
-  assert.ok(!JSON.stringify(preview).includes("37.386"));
-  assert.ok(!JSON.stringify(preview).includes("-122.086"));
+  assert.ok(!JSON.stringify(preview).includes("1.5"));
+  assert.ok(!JSON.stringify(preview).includes("2.5"));
 
   const fromDeparture = buildAddPreconditionSchedule({
     days_of_week: ["Mon", "Wed"],
@@ -126,6 +130,12 @@ test("buildAddPreconditionSchedule: validation before any network shape", () => 
     days_of_week: "Mon", enabled: true, lat: 0, lon: 0, precondition_time: 0, name: "x".repeat(MAX_SCHEDULE_NAME_LENGTH + 1),
   }));
   assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "Mon", enabled: true, lat: 0, lon: 0 }));
+  assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "Mon", enabled: true, lat: Number.NaN, lon: 0, precondition_time: 0 }));
+  assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "Mon", enabled: true, lat: 0, lon: Number.POSITIVE_INFINITY, precondition_time: 0 }));
+  assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "Mon", enabled: true, lat: 0, lon: 0, precondition_time: 0, one_time: "yes" }));
+  assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "Mon", enabled: true, lat: 0, lon: 0, precondition_time: 0, name: "Work\n" }));
+  assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "Mon", enabled: true, lat: 0, lon: 0, precondition_time: 0, name: "Work\u0000" }));
+  assertInvalid(() => buildAddPreconditionSchedule({ days_of_week: "constructor", enabled: true, lat: 0, lon: 0, precondition_time: 0 }));
 });
 
 test("add_precondition_schedule: dry-run hides coordinates and makes zero network calls", async () => {
@@ -142,7 +152,7 @@ test("add_precondition_schedule: dry-run hides coordinates and makes zero networ
     lon: "[coordinates, not echoed]",
     precondition_time: 420,
   });
-  assert.ok(!JSON.stringify(b).includes("37.386"));
+  assert.ok(!JSON.stringify(b).includes("1.5"));
   assert.equal(calls.length, 0);
 });
 
@@ -165,8 +175,8 @@ test("add_precondition_schedule: happy path via proxy; never Fleet REST; never w
     arguments: {
       days_of_week: ["Tue", "Thu"],
       enabled: true,
-      lat: 40.5,
-      lon: -74.25,
+      lat: 3.5,
+      lon: 4.5,
       departure: "06:30",
       one_time: false,
       name: "Gym",
@@ -176,15 +186,15 @@ test("add_precondition_schedule: happy path via proxy; never Fleet REST; never w
   assert.equal(b.ok, true);
   assert.equal(b.sent, true);
   assert.equal(b.readBackWith, "get_schedules");
-  assert.ok(!JSON.stringify(b).includes("40.5"));
+  assert.ok(!JSON.stringify(b).includes("3.5"));
   const sent = cmdCalls(calls);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].url, `${PROXY}/api/1/vehicles/${VIN}/command/add_precondition_schedule`);
   assert.deepEqual(sentBody(sent[0]), {
     days_of_week: "Tues,Thurs",
     enabled: true,
-    lat: 40.5,
-    lon: -74.25,
+    lat: 3.5,
+    lon: 4.5,
     precondition_time: 390,
     one_time: false,
     name: "Gym",
@@ -208,7 +218,7 @@ test("add_precondition_schedule: update existing id; TESLA_FLEET_DRY_RUN masks c
   assert.equal(would.body.lat, "[coordinates, not echoed]");
   assert.equal(would.body.lon, "[coordinates, not echoed]");
   assert.equal(would.body.id, 12345);
-  assert.ok(!JSON.stringify(b).includes("37.386"));
+  assert.ok(!JSON.stringify(b).includes("1.5"));
 });
 
 test("add_precondition_schedule: asleep / unpaired / no proxy refused before send", async () => {
@@ -272,6 +282,12 @@ test("add_precondition_schedule: invalid args refused with zero network", async 
     { days_of_week: "Mon", enabled: true, lat: 1, lon: 2, precondition_time: 420, departure: "07:00" },
     { days_of_week: "Mon", enabled: true, lat: 1, lon: 2, precondition_time: -1 },
     { days_of_week: "Mon", enabled: true, lat: "1", lon: 2, precondition_time: 0 },
+    { days_of_week: "constructor", enabled: true, lat: 1, lon: 2, precondition_time: 0 },
+    { days_of_week: "__proto__", enabled: true, lat: 1, lon: 2, precondition_time: 0 },
+    { days_of_week: "Mon", enabled: true, lat: Number.NaN, lon: 2, precondition_time: 0 },
+    { days_of_week: "Mon", enabled: true, lat: 1, lon: Number.POSITIVE_INFINITY, precondition_time: 0 },
+    { days_of_week: "Mon", enabled: true, lat: 1, lon: 2, precondition_time: 0, one_time: "yes" },
+    { days_of_week: "Mon", enabled: true, lat: 1, lon: 2, precondition_time: 0, name: "line\nbreak" },
   ];
   for (const a of bad) {
     for (const extra of [{}, intent]) {
@@ -293,6 +309,23 @@ test("remove_precondition_schedule: dry-run, send, validation, errors", async ()
     assert.equal(calls.length, 0);
     const bad = body(await c.callTool({ name: "remove_precondition_schedule", arguments: { id: 0, ...intent } }));
     assert.equal(bad.code, "invalid_arguments");
+    for (const id of ["42", 1.5, -1, null, Number.NaN]) {
+      const shaped = body(await c.callTool({ name: "remove_precondition_schedule", arguments: { id, ...intent } }));
+      assert.equal(shaped.code, "invalid_arguments", JSON.stringify(id));
+    }
+    const noIntent = body(await c.callTool({ name: "remove_precondition_schedule", arguments: { id: 42, confirm: true } }));
+    assert.equal(noIntent.code, "user_request_required");
+    assert.equal(calls.length, 0);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv({ ...ON, TESLA_FLEET_DRY_RUN: "1" }));
+    const b = body(await (await connect(ctx)).callTool({
+      name: "remove_precondition_schedule",
+      arguments: { id: 42, ...intent },
+    }));
+    assert.equal(b.dryRunMode, "TESLA_FLEET_DRY_RUN");
+    assert.equal(b.sent, false);
+    assert.deepEqual((b.wouldSend as Array<{ body: Record<string, unknown> }>)[0].body, { id: 42 });
     assert.equal(calls.length, 0);
   }
   {
@@ -347,6 +380,15 @@ test("schedule commands: hidden and refused in read-only; listed when commands o
   const rem = tools.find((t) => t.name === "remove_precondition_schedule");
   assert.ok(add && rem);
   assert.match(String(add.description), /never from a routine/i);
-  assert.match(String(add.description), /coordinates are never echoed/i);
+  assert.match(String(add.description), /previews and dry-runs never echo/i);
+  assert.match(String(add.description), /replaces the whole schedule/i);
+  assert.match(String(add.description), /v0\.2\.1/);
+  const schema = add.inputSchema as { properties: Record<string, { minimum?: number; maximum?: number; minLength?: number; maxLength?: number }> };
+  assert.equal(schema.properties.lat.minimum, -90);
+  assert.equal(schema.properties.lat.maximum, 90);
+  assert.equal(schema.properties.lon.minimum, -180);
+  assert.equal(schema.properties.lon.maximum, 180);
+  assert.equal(schema.properties.name.minLength, 1);
+  assert.equal(schema.properties.name.maxLength, MAX_SCHEDULE_NAME_LENGTH);
   assert.match(String(rem.description), /get_schedules/);
 });
