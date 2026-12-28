@@ -9,6 +9,8 @@ import { test } from "node:test";
 import {
   buildAddChargeSchedule,
   clockToMinutes,
+  encodeDaysOfWeek,
+  parseSavedChargeLocation,
   parseSavedChargeSchedule,
   resolveChargeClock,
 } from "../src/tools/commands.js";
@@ -64,20 +66,33 @@ function assertInvalid(fn: () => unknown): void {
   assert.throws(fn, (e: unknown) => e instanceof LocalRefusal && e.code === "invalid_arguments");
 }
 
-function noCoords(value: unknown): void {
+function noCoords(value: unknown, lat = "1.5", lon = "2.5"): void {
   const s = JSON.stringify(value);
-  assert.ok(!s.includes("1.5"), "latitude leaked");
-  assert.ok(!s.includes("2.5"), "longitude leaked");
+  assert.ok(!s.includes(lat), "latitude leaked");
+  assert.ok(!s.includes(lon), "longitude leaked");
 }
 
-test("clockToMinutes / resolveChargeClock: HH:MM or minutes, not both", () => {
+test("clockToMinutes / resolveChargeClock: HH:MM or minutes, not both; clock bounds", () => {
   assert.equal(clockToMinutes("01:30", "start"), 90);
+  assert.equal(clockToMinutes("00:00", "start"), 0);
+  assert.equal(clockToMinutes("23:59", "end"), 1439);
   assert.equal(resolveChargeClock({ start: "01:30" }, "start_time", "start", true), 90);
   assert.equal(resolveChargeClock({ start_time: 90 }, "start_time", "start", true), 90);
+  assert.equal(resolveChargeClock({ start_time: 0 }, "start_time", "start", true), 0);
+  assert.equal(resolveChargeClock({ end_time: 1439 }, "end_time", "end", true), 1439);
   assert.equal(resolveChargeClock({}, "end_time", "end", false), undefined);
   assertInvalid(() => clockToMinutes("24:00", "start"));
   assertInvalid(() => resolveChargeClock({}, "start_time", "start", true));
   assertInvalid(() => resolveChargeClock({ start: "01:30", start_time: 90 }, "start_time", "start", true));
+  assertInvalid(() => resolveChargeClock({ start_time: -1 }, "start_time", "start", true));
+  assertInvalid(() => resolveChargeClock({ start_time: 1440 }, "start_time", "start", true));
+  assertInvalid(() => resolveChargeClock({ end_time: -1 }, "end_time", "end", true));
+  assertInvalid(() => resolveChargeClock({ end_time: 1440 }, "end_time", "end", true));
+});
+
+test("encodeDaysOfWeek: bitmask 0 cannot be encoded for tesla-http-proxy getDays", () => {
+  assert.throws(() => encodeDaysOfWeek(0), (e: unknown) => e instanceof LocalRefusal && e.code === "invalid_arguments" && /days_of_week 0 cannot be encoded/.test(e.message) && /getDays/.test(e.message));
+  assert.throws(() => encodeDaysOfWeek("0"), (e: unknown) => e instanceof LocalRefusal && /days_of_week 0 cannot be encoded/.test((e as Error).message));
 });
 
 test("buildAddChargeSchedule: proxy body; coordinates never in preview", () => {
@@ -87,6 +102,7 @@ test("buildAddChargeSchedule: proxy body; coordinates never in preview", () => {
     end: "06:00",
     one_time: true,
     id: 42,
+    name: "Night",
   });
   assert.deepEqual(b, {
     days_of_week: "Weekdays",
@@ -99,8 +115,10 @@ test("buildAddChargeSchedule: proxy body; coordinates never in preview", () => {
     lon: 2.5,
     one_time: true,
     id: 42,
+    name: "Night",
   });
   const pb = preview.body as Record<string, unknown>;
+  assert.equal(pb.name, "Night");
   assert.equal(pb.lat, "[coordinates, not echoed]");
   assert.equal(pb.lon, "[coordinates, not echoed]");
   noCoords(preview);
@@ -134,8 +152,42 @@ test("parseSavedChargeSchedule: keeps rewrite fields; refuses missing location",
   assert.equal(parsed.days_of_week, "Weekdays");
   assert.equal(parsed.lat, 1.5);
   assert.equal(parsed.lon, 2.5);
+  assert.equal(parsed.name, "Night");
   assert.equal(parseSavedChargeSchedule({ ...SAVED, latitude: undefined, longitude: undefined }), undefined);
   assert.equal(parseSavedChargeSchedule({ ...SAVED, id: 0 }), undefined);
+  assert.equal(parseSavedChargeSchedule({ ...SAVED, days_of_week: 0 }), undefined);
+});
+
+test("parseSavedChargeSchedule: string days, lat/lon fallback, start-only / end-only null times", () => {
+  const fromString = parseSavedChargeSchedule({ ...SAVED, days_of_week: "Weekdays" });
+  assert.ok(fromString);
+  assert.equal(fromString.days_of_week, "Weekdays");
+  const fromNumericString = parseSavedChargeSchedule({ ...SAVED, days_of_week: "62" });
+  assert.ok(fromNumericString);
+  assert.equal(fromNumericString.days_of_week, "Weekdays");
+  const fallback = parseSavedChargeSchedule({
+    ...SAVED, latitude: undefined, longitude: undefined, lat: 1.5, lon: 2.5,
+  });
+  assert.ok(fallback);
+  assert.equal(fallback.lat, 1.5);
+  assert.equal(fallback.lon, 2.5);
+  const startOnly = parseSavedChargeSchedule({
+    ...SAVED, start_enabled: true, start_time: 90, end_enabled: false, end_time: null,
+  });
+  assert.ok(startOnly);
+  assert.equal(startOnly.end_time, 0);
+  const endOnly = parseSavedChargeSchedule({
+    ...SAVED, start_enabled: false, start_time: null, end_enabled: true, end_time: 360,
+  });
+  assert.ok(endOnly);
+  assert.equal(endOnly.start_time, 0);
+});
+
+test("parseSavedChargeLocation: needs only id and coordinates", () => {
+  const loc = parseSavedChargeLocation({ id: 42, latitude: 1.5, longitude: 2.5, days_of_week: "nope" });
+  assert.ok(loc);
+  assert.equal(loc.lat, 1.5);
+  assert.equal(parseSavedChargeLocation({ id: 42, days_of_week: 62 }), undefined);
 });
 
 test("add_charge_schedule: dry-run hides coordinates and makes zero network calls", async () => {
@@ -181,7 +233,7 @@ test("add_charge_schedule: happy path via proxy; never Fleet REST; never wakes",
   assert.equal(b.ok, true);
   assert.equal(b.sent, true);
   assert.equal(b.readBackWith, "get_schedules");
-  assert.ok(!JSON.stringify(b).includes("3.5"));
+  noCoords(b, "3.5", "4.5");
   const sent = cmdCalls(calls);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].url, `${PROXY}/api/1/vehicles/${VIN}/command/add_charge_schedule`);
@@ -235,6 +287,7 @@ test("add_charge_schedule: update by id without lat/lon copies saved location; o
     id: 42,
     lat: 1.5,
     lon: 2.5,
+    name: "Night",
   });
 });
 
@@ -275,6 +328,7 @@ test("set_charge_schedule_enabled: disable and re-enable preserve saved settings
       one_time: false,
       lat: 1.5,
       lon: 2.5,
+      name: "Night",
     });
     assert.equal(dataCalls(calls).length, 1);
     assert.ok(!calls.some((x) => x.url.includes("wake_up")));
@@ -290,6 +344,10 @@ test("set_charge_schedule_enabled: dry-run makes zero network calls and does not
   assert.equal(b.dryRun, true);
   assert.equal(b.sent, false);
   assert.equal(b.endpoint, "POST /api/1/vehicles/{vin}/command/add_charge_schedule");
+  const preview = b.body as Record<string, unknown>;
+  assert.equal(preview.start_enabled, "[saved start_enabled, read at send time]");
+  assert.equal(preview.end_enabled, "[saved end_enabled, read at send time]");
+  assert.equal(preview.one_time, "[saved one_time, read at send time]");
   noCoords(b);
   assert.equal(calls.length, 0);
 });
@@ -319,6 +377,8 @@ test("set_charge_schedule_enabled: missing or incomplete schedule refused; nothi
     assert.equal(b.code, "charge_schedule_incomplete");
     assert.equal(cmdCalls(calls).length, 0);
     noCoords(b);
+    assert.match(String(b.hint), /do not pass a location/i);
+    assert.doesNotMatch(String(b.hint), /Pass lat and lon only when creating/);
   }
 });
 
@@ -460,4 +520,275 @@ test("get_schedules still drops charge schedule locations after write tools exis
   noCoords(b);
   assert.equal(cs.latitude, undefined);
   assert.equal(cs.longitude, undefined);
+});
+
+test("set_charge_schedule_enabled: disable then re-enable on the same context does two fresh live reads", async () => {
+  let enabled = true;
+  const { ctx, calls } = setup(baseEnv(ON), {
+    ...addCmd(),
+    [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: () => ({
+      status: 200,
+      body: { response: { ...fixtureData(true), charge_schedule_data: { charge_schedules: [{ ...SAVED, enabled }] } } },
+    }),
+  });
+  const c = await connect(ctx);
+  const off = body(await c.callTool({
+    name: "set_charge_schedule_enabled",
+    arguments: { id: 42, enabled: false, confirm: true, user_request: "charge as soon as I plug in" },
+  }));
+  assert.equal(off.ok, true);
+  enabled = false;
+  const on = body(await c.callTool({
+    name: "set_charge_schedule_enabled",
+    arguments: { id: 42, enabled: true, confirm: true, user_request: "turn scheduled charging back on" },
+  }));
+  assert.equal(on.ok, true);
+  assert.equal(dataCalls(calls).length, 2);
+  assert.equal(cmdCalls(calls).length, 2);
+  assert.equal(sentBody(cmdCalls(calls)[1]).enabled, true);
+});
+
+test("set_charge_schedule_enabled: pre-send gates make no command and no live data call", async () => {
+  {
+    const { ctx, calls } = setup(baseEnv({ ...ON, TESLA_FLEET_DRY_RUN: "1" }));
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.dryRunMode, "TESLA_FLEET_DRY_RUN");
+    assert.equal(b.sent, false);
+    assert.equal(calls.length, 0);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON));
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, confirm: true },
+    }));
+    assert.equal(b.code, "user_request_required");
+    assert.equal(calls.length, 0);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}`]: () => ({ status: 200, body: { response: { vin: VIN, state: "asleep" } } }),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "vehicle_not_online");
+    assert.equal(cmdCalls(calls).length, 0);
+    assert.equal(dataCalls(calls).length, 0);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`POST ${BASE}/api/1/vehicles/fleet_status`]: () => ({
+        status: 200,
+        body: { response: { key_paired_vins: [], unpaired_vins: [VIN] } },
+      }),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "virtual_key_missing");
+    assert.equal(cmdCalls(calls).length, 0);
+    assert.equal(dataCalls(calls).length, 0);
+  }
+  {
+    const env = baseEnv(ON);
+    delete (env as Record<string, string | undefined>).TESLA_COMMAND_PROXY_URL;
+    const { ctx, calls } = setup(env);
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "proxy_not_configured");
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("set_charge_schedule_enabled: failed or unreadable charge_schedule_data; nothing sent", async () => {
+  for (const status of [500, 408] as const) {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: () => ({ status, body: { error: "unavailable" } }),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "charge_schedule_unreadable", String(status));
+    assert.equal(cmdCalls(calls).length, 0);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: () => ({
+        status: 403, body: { error: "unauthorized_missing_scopes", error_description: "missing scopes" },
+      }),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "missing_scope");
+    assert.equal(cmdCalls(calls).length, 0);
+  }
+  for (const payload of [
+    { response: { ...fixtureData(true) } },
+    { response: { ...fixtureData(true), charge_schedule_data: null } },
+    { response: { ...fixtureData(true), charge_schedule_data: [] } },
+    { response: { ...fixtureData(true), charge_schedule_data: {} } },
+    { response: { ...fixtureData(true), charge_schedule_data: { charge_schedules: null } } },
+  ]) {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: () => ({ status: 200, body: payload }),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "charge_schedule_unreadable", JSON.stringify(payload.response.charge_schedule_data));
+    assert.equal(cmdCalls(calls).length, 0);
+  }
+});
+
+test("set_charge_schedule_enabled: sibling incomplete row, one_time, lat/lon fallback, days 0", async () => {
+  {
+    const sibling = { id: 7, enabled: true };
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([sibling, { ...SAVED, enabled: true }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.ok, true);
+    assert.equal(sentBody(cmdCalls(calls)[0]).id, 42);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([{ ...SAVED, enabled: true, one_time: true }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.ok, true);
+    assert.equal(sentBody(cmdCalls(calls)[0]).one_time, true);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([{
+        ...SAVED, enabled: true, latitude: undefined, longitude: undefined, lat: 1.5, lon: 2.5,
+      }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.ok, true);
+    noCoords(b);
+    assert.equal(sentBody(cmdCalls(calls)[0]).lat, 1.5);
+    assert.equal(sentBody(cmdCalls(calls)[0]).lon, 2.5);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([{ ...SAVED, days_of_week: 0, one_time: true }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled: false, ...intent },
+    }));
+    assert.equal(b.code, "charge_schedule_incomplete");
+    assert.match(String(b.error), /days_of_week 0/);
+    assert.equal(cmdCalls(calls).length, 0);
+  }
+});
+
+test("set_charge_schedule_enabled: already enabled or disabled is a no-op", async () => {
+  for (const enabled of [true, false]) {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([{ ...SAVED, enabled }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({
+      name: "set_charge_schedule_enabled",
+      arguments: { id: 42, enabled, ...intent },
+    }));
+    assert.equal(b.ok, true);
+    assert.equal(b.noop, true);
+    assert.equal(b.sent, false);
+    assert.equal(cmdCalls(calls).length, 0);
+    assert.equal(dataCalls(calls).length, 1);
+    noCoords(b);
+  }
+});
+
+test("add_charge_schedule: update without lat/lon not-found, incomplete, or location-only sibling", async () => {
+  const update = {
+    id: 42, days_of_week: "Weekdays", enabled: true, start_enabled: true, end_enabled: false, start_time: 90, one_time: false, ...intent,
+  };
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([]),
+    });
+    const b = body(await (await connect(ctx)).callTool({ name: "add_charge_schedule", arguments: update }));
+    assert.equal(b.code, "charge_schedule_not_found");
+    assert.equal(cmdCalls(calls).length, 0);
+    assert.match(String(b.hint), /Pass lat and lon only when creating/);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([{ ...SAVED, latitude: undefined, longitude: undefined }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({ name: "add_charge_schedule", arguments: update }));
+    assert.equal(b.code, "charge_schedule_incomplete");
+    assert.equal(cmdCalls(calls).length, 0);
+  }
+  {
+    const { ctx, calls } = setup(baseEnv(ON), {
+      ...addCmd(),
+      [`GET ${BASE}/api/1/vehicles/${VIN}/vehicle_data`]: liveSchedules([{ id: 42, latitude: 1.5, longitude: 2.5, name: "Night" }]),
+    });
+    const b = body(await (await connect(ctx)).callTool({ name: "add_charge_schedule", arguments: update }));
+    assert.equal(b.ok, true);
+    noCoords(b);
+    assert.equal(sentBody(cmdCalls(calls)[0]).lat, 1.5);
+    assert.equal(sentBody(cmdCalls(calls)[0]).name, "Night");
+  }
+});
+
+test("add_charge_schedule: missing_scope on the command itself", async () => {
+  const { ctx } = setup(baseEnv(ON), addCmd(() => ({
+    status: 403, body: { error: "unauthorized_missing_scopes", error_description: "missing scopes" },
+  })));
+  const b = body(await (await connect(ctx)).callTool({ name: "add_charge_schedule", arguments: { ...BASE_ADD, ...intent } }));
+  assert.equal(b.code, "missing_scope");
+  assert.match(String(b.hint), /vehicle_charging_cmds/);
+});
+
+test("add_charge_schedule: invalid clock bounds refused with zero network", async () => {
+  const { ctx, calls } = setup(baseEnv(ON));
+  const c = await connect(ctx);
+  for (const start_time of [-1, 1440]) {
+    const res = await c.callTool({ name: "add_charge_schedule", arguments: { ...BASE_ADD, start_time, ...intent } });
+    assert.equal(isError(res), true);
+    assert.equal(body(res).code, "invalid_arguments");
+  }
+  for (const start_time of [0, 1439]) {
+    const built = buildAddChargeSchedule({ ...BASE_ADD, start_time });
+    assert.equal(built.body.start_time, start_time);
+  }
+  assert.equal(calls.length, 0);
 });
