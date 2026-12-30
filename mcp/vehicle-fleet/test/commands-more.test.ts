@@ -58,6 +58,9 @@ test("every vehicle command: without confirm = preview with zero network; read-o
     set_auto_seat_climate: { seat: "driver", on: true }, adjust_volume: { volume: 5 }, trigger_homelink: { lat: 1.5, lon: 2.5 },
     add_precondition_schedule: { days_of_week: "Weekdays", enabled: true, lat: 1.5, lon: 2.5, precondition_time: 420 },
     remove_precondition_schedule: { id: 42 },
+    add_charge_schedule: { days_of_week: "Weekdays", enabled: true, start_enabled: true, end_enabled: false, start_time: 90, lat: 1.5, lon: 2.5 },
+    set_charge_schedule_enabled: { id: 42, enabled: false },
+    remove_charge_schedule: { id: 42 },
   };
   const argsFor = (n: string) => CASES.find((c) => c[0] === n)?.[1] ?? extra[n] ?? {};
   {

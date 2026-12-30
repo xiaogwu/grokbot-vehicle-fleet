@@ -31,6 +31,7 @@ export const VEHICLE_COMMANDS = [
   "media_toggle_playback", "media_next_track", "media_prev_track", "media_next_fav", "media_prev_fav",
   "media_volume_up", "media_volume_down", "adjust_volume",
   "add_precondition_schedule", "remove_precondition_schedule",
+  "add_charge_schedule", "set_charge_schedule_enabled", "remove_charge_schedule",
 ];
 export const ENERGY_COMMANDS = ["set_backup_reserve", "set_operation_mode", "set_storm_mode", "set_grid_import_export", "set_off_grid_vehicle_charging_reserve"];
 /** EXPERIMENTAL command tools (signed locally, see src/signed). */

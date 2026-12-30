@@ -282,11 +282,16 @@ export class FleetClient {
     return out;
   }
 
-  /** Live vehicle_data for the given endpoints. Caller must ensure online first. */
-  async vehicleDataLive(vin: string, endpoints: string[], deadline?: number): Promise<{ data: Record<string, unknown>; ageSec: number }> {
+  /**
+   * Live vehicle_data for the given endpoints. Caller must ensure online first.
+   * `fresh: true` skips the 60 s memory cache (used when a command must rewrite a saved schedule).
+   */
+  async vehicleDataLive(vin: string, endpoints: string[], deadline?: number, opts?: { fresh?: boolean }): Promise<{ data: Record<string, unknown>; ageSec: number }> {
     const key = `live:${vin}:${[...endpoints].sort().join(";")}`;
-    const hit = this.cache.get<Record<string, unknown>>(key, LIVE_TTL_MS);
-    if (hit) return { data: hit.value, ageSec: hit.ageSec };
+    if (!opts?.fresh) {
+      const hit = this.cache.get<Record<string, unknown>>(key, LIVE_TTL_MS);
+      if (hit) return { data: hit.value, ageSec: hit.ageSec };
+    }
     this.limiter.take("data", vin);
     const base = await this.resolveBaseUrl(deadline);
     const q = encodeURIComponent(endpoints.join(";"));

@@ -22,7 +22,12 @@ export type Step = { endpoint: string; body: Record<string, unknown> };
  * preview.body (or preview.destination for navigation) replaces the step body in every preview and
  * dry-run echo, so values that must not be echoed (coordinates, a PIN) never appear in output.
  */
-export type Built = { steps: Step[]; preview?: Record<string, unknown> };
+export type Built = {
+  steps: Step[];
+  preview?: Record<string, unknown>;
+  /** When set, runVehicle returns this and sends nothing (send-time no-op). */
+  skipSend?: Record<string, unknown>;
+};
 
 type CommandSpec = {
   name: string;
@@ -166,8 +171,11 @@ export const MIN_VOLUME = 0;
 export const MAX_VOLUME = 10;
 
 /** Minutes after midnight (car local time), matching get_schedules / Fleet API. */
-export const MIN_PRECONDITION_TIME = 0;
-export const MAX_PRECONDITION_TIME = 24 * 60 - 1;
+export const MIN_SCHEDULE_MINUTES = 0;
+export const MAX_SCHEDULE_MINUTES = 24 * 60 - 1;
+/** Aliases kept for precondition-schedule callers. */
+export const MIN_PRECONDITION_TIME = MIN_SCHEDULE_MINUTES;
+export const MAX_PRECONDITION_TIME = MAX_SCHEDULE_MINUTES;
 /** Schedule display name length (protobuf string; community clients cap near 64). */
 export const MAX_SCHEDULE_NAME_LENGTH = 64;
 
@@ -212,12 +220,18 @@ function daysMaskToProxy(mask: number): string {
  */
 export function encodeDaysOfWeek(v: unknown): string {
   if (typeof v === "number") {
+    if (v === 0) {
+      bad("days_of_week 0 cannot be encoded: tesla-http-proxy getDays requires a day-name string (All, Weekdays, or Sun–Sat); a one-time schedule with no days cannot be written through the stock proxy");
+    }
     if (!Number.isInteger(v) || v < 1 || v > ALL_DAYS_MASK) bad("days_of_week bitmask must be an integer from 1 to 127");
     return daysMaskToProxy(v);
   }
   const tokens: string[] = [];
   if (typeof v === "string") {
     const s = v.trim();
+    if (s === "0") {
+      bad("days_of_week 0 cannot be encoded: tesla-http-proxy getDays requires a day-name string (All, Weekdays, or Sun–Sat); a one-time schedule with no days cannot be written through the stock proxy");
+    }
     if (!s) bad("days_of_week must be All, Weekdays, or a comma-separated list of day names");
     for (const part of s.split(",")) {
       const t = part.trim();
@@ -244,10 +258,7 @@ export function encodeDaysOfWeek(v: unknown): string {
 
 /** HH:MM (car local) → minutes after midnight, matching get_schedules `departure`. */
 export function departureToMinutes(v: unknown): number {
-  if (typeof v !== "string" || !v.trim()) bad("departure must be an HH:MM time string (car local time)");
-  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(v.trim());
-  if (!m) bad("departure must be HH:MM (00:00–23:59, car local time)");
-  return Number(m[1]) * 60 + Number(m[2]);
+  return clockToMinutes(v, "departure");
 }
 
 /**
@@ -300,6 +311,325 @@ export function buildAddPreconditionSchedule(a: ToolArgs): { body: Record<string
   return { body, preview: { body: previewBody } };
 }
 
+const COORD_ECHO = "[coordinates, not echoed]";
+const COORD_FROM_CAR = "[schedule location, read at send time]";
+
+/** HH:MM (car local) → minutes after midnight. */
+export function clockToMinutes(v: unknown, name: string): number {
+  if (typeof v !== "string" || !v.trim()) bad(`${name} must be an HH:MM time string (car local time)`);
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(v.trim());
+  if (!m) bad(`${name} must be HH:MM (00:00–23:59, car local time)`);
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/**
+ * Resolve a charge-schedule clock: minutes (`start_time` / `end_time`) or HH:MM (`start` / `end`
+ * from get_schedules). When required is false and both are omitted, returns undefined.
+ */
+export function resolveChargeClock(a: ToolArgs, minutesKey: string, hhmmKey: string, required: boolean): number | undefined {
+  const hasMin = a[minutesKey] !== undefined;
+  const hasClock = a[hhmmKey] !== undefined;
+  if (hasMin && hasClock) bad(`pass either ${minutesKey} (minutes) or ${hhmmKey} (HH:MM), not both`);
+  if (!hasMin && !hasClock) {
+    if (required) bad(`pass ${minutesKey} (minutes after midnight) or ${hhmmKey} (HH:MM)`);
+    return undefined;
+  }
+  if (hasClock) return clockToMinutes(a[hhmmKey], hhmmKey);
+  return int(a[minutesKey], minutesKey, MIN_SCHEDULE_MINUTES, MAX_SCHEDULE_MINUTES);
+}
+
+/** Both lat and lon, or neither. One without the other is refused. */
+export function optionalCoords(a: ToolArgs): { lat: number; lon: number } | undefined {
+  const hasLat = a.lat !== undefined;
+  const hasLon = a.lon !== undefined;
+  if (!hasLat && !hasLon) return undefined;
+  if (hasLat !== hasLon) bad("pass both lat and lon, or neither");
+  return coords(a);
+}
+
+function redactChargePreview(body: Record<string, unknown>, locEcho: string): Record<string, unknown> {
+  const preview: Record<string, unknown> = {
+    days_of_week: body.days_of_week,
+    enabled: body.enabled,
+    start_enabled: body.start_enabled,
+    end_enabled: body.end_enabled,
+    start_time: body.start_time,
+    end_time: body.end_time,
+    lat: locEcho,
+    lon: locEcho,
+  };
+  if (body.one_time !== undefined) preview.one_time = body.one_time;
+  if (body.id !== undefined) preview.id = body.id;
+  if (body.name !== undefined) preview.name = body.name;
+  else if (body.id !== undefined && locEcho === COORD_FROM_CAR) preview.name = "[saved name, kept if present at send time]";
+  return preview;
+}
+
+/**
+ * Build add_charge_schedule body. lat/lon are never put in preview.body. Create requires
+ * coordinates. Update by id may omit them: sendPlan then copies the saved location from the car.
+ * The stock proxy builds a whole new schedule from the request, so an update by id replaces
+ * every field except a location that is filled from the car.
+ */
+export function buildAddChargeSchedule(a: ToolArgs): { body: Record<string, unknown>; preview: Record<string, unknown> } {
+  const days_of_week = encodeDaysOfWeek(a.days_of_week);
+  const enabled = bool(a.enabled, "enabled");
+  const start_enabled = bool(a.start_enabled, "start_enabled");
+  const end_enabled = bool(a.end_enabled, "end_enabled");
+  if (!start_enabled && !end_enabled) bad("at least one of start_enabled or end_enabled must be true");
+  const start_time = resolveChargeClock(a, "start_time", "start", start_enabled) ?? 0;
+  const end_time = resolveChargeClock(a, "end_time", "end", end_enabled) ?? 0;
+  const id = a.id !== undefined ? int(a.id, "id", 1, Number.MAX_SAFE_INTEGER) : undefined;
+  const loc = optionalCoords(a);
+  if (!loc && id === undefined) bad("lat and lon are required when creating a charge schedule");
+  const body: Record<string, unknown> = { days_of_week, enabled, start_enabled, end_enabled, start_time, end_time };
+  if (loc) {
+    body.lat = loc.lat;
+    body.lon = loc.lon;
+  }
+  if (a.one_time !== undefined) body.one_time = bool(a.one_time, "one_time");
+  if (id !== undefined) body.id = id;
+  const name = optionalScheduleName(a);
+  if (name !== undefined) body.name = name;
+  return { body, preview: { body: redactChargePreview(body, loc ? COORD_ECHO : COORD_FROM_CAR) } };
+}
+
+export type SavedChargeSchedule = {
+  id: number;
+  days_of_week: string;
+  enabled: boolean;
+  start_enabled: boolean;
+  end_enabled: boolean;
+  start_time: number;
+  end_time: number;
+  one_time: boolean;
+  lat: number;
+  lon: number;
+  name?: string;
+};
+
+export type SavedChargeLocation = {
+  id: number;
+  lat: number;
+  lon: number;
+  name?: string;
+};
+
+function finiteCoord(v: unknown, min: number, max: number): number | undefined {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) return undefined;
+  return v;
+}
+
+function scheduleId(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= Number.MAX_SAFE_INTEGER) return v;
+  return undefined;
+}
+
+function clockMinutes(v: unknown): number | undefined {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < MIN_SCHEDULE_MINUTES || v > MAX_SCHEDULE_MINUTES) return undefined;
+  return v;
+}
+
+/** Saved display name, if it is a nonempty string the write path can forward. */
+function savedScheduleName(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  if (CONTROL_CHARS_RE.test(v)) return undefined;
+  const n = v.trim();
+  if (!n || n.length > MAX_SCHEDULE_NAME_LENGTH) return undefined;
+  return n;
+}
+
+/**
+ * Encode a days_of_week value from vehicle_data. Accepts the bitmask number, a
+ * numeric string, or a day-name string. Returns undefined when it cannot be rewritten.
+ */
+function encodeSavedDaysOfWeek(v: unknown): string | undefined {
+  try {
+    if (typeof v === "string" && /^\s*\d+\s*$/.test(v)) return encodeDaysOfWeek(Number(v.trim()));
+    return encodeDaysOfWeek(v);
+  } catch {
+    return undefined;
+  }
+}
+
+function savedDaysAreZero(v: unknown): boolean {
+  if (v === 0) return true;
+  if (typeof v !== "string") return false;
+  const s = v.trim();
+  return s === "0" || s === "00";
+}
+
+/**
+ * Parse one charge_schedules[] row from vehicle_data. Locations stay in the returned object
+ * for a rewrite command; callers must never put them in tool output.
+ */
+export function parseSavedChargeSchedule(raw: unknown): SavedChargeSchedule | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const id = scheduleId(r.id);
+  if (id === undefined) return undefined;
+  const days_of_week = encodeSavedDaysOfWeek(r.days_of_week);
+  if (days_of_week === undefined) return undefined;
+  if (typeof r.enabled !== "boolean" || typeof r.start_enabled !== "boolean" || typeof r.end_enabled !== "boolean") return undefined;
+  const start_time = clockMinutes(r.start_time) ?? (r.start_enabled ? undefined : 0);
+  const end_time = clockMinutes(r.end_time) ?? (r.end_enabled ? undefined : 0);
+  if (start_time === undefined || end_time === undefined) return undefined;
+  const loc = parseSavedChargeLocation(raw);
+  if (!loc) return undefined;
+  const name = savedScheduleName(r.name);
+  return {
+    id,
+    days_of_week,
+    enabled: r.enabled,
+    start_enabled: r.start_enabled,
+    end_enabled: r.end_enabled,
+    start_time,
+    end_time,
+    one_time: r.one_time === true,
+    lat: loc.lat,
+    lon: loc.lon,
+    ...(name !== undefined ? { name } : {}),
+  };
+}
+
+/**
+ * Location-only parse for an update by id that omitted lat/lon. Other rewrite fields
+ * are not required: the caller already supplied days, times and enabled.
+ */
+export function parseSavedChargeLocation(raw: unknown): SavedChargeLocation | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const id = scheduleId(r.id);
+  if (id === undefined) return undefined;
+  const lat = finiteCoord(r.latitude ?? r.lat, -90, 90);
+  const lon = finiteCoord(r.longitude ?? r.lon, -180, 180);
+  if (lat === undefined || lon === undefined) return undefined;
+  const name = savedScheduleName(r.name);
+  return { id, lat, lon, ...(name !== undefined ? { name } : {}) };
+}
+
+function chargeScheduleBody(s: SavedChargeSchedule, enabled: boolean): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    id: s.id,
+    days_of_week: s.days_of_week,
+    enabled,
+    start_enabled: s.start_enabled,
+    end_enabled: s.end_enabled,
+    start_time: s.start_time,
+    end_time: s.end_time,
+    one_time: s.one_time,
+    lat: s.lat,
+    lon: s.lon,
+  };
+  if (s.name !== undefined) body.name = s.name;
+  return body;
+}
+
+type ChargeLoadPurpose = "update_location" | "rewrite";
+
+const CHARGE_UNREADABLE_HINT = "The check is required before this command. Locations stay omitted from get_schedules and from this tool's output.";
+
+function chargeLoadHint(purpose: ChargeLoadPurpose): string {
+  if (purpose === "update_location") {
+    return "Read schedules with get_schedules (locations stay omitted). This update omitted lat and lon, and the saved location could not be copied.";
+  }
+  return "Read schedules with get_schedules (locations stay omitted). Enable or disable uses the saved schedule; do not pass a location.";
+}
+
+function chargeScheduleRows(data: Record<string, unknown>): unknown[] {
+  const block = data.charge_schedule_data;
+  if (!block || typeof block !== "object" || Array.isArray(block)) {
+    throw new LocalRefusal(
+      "charge_schedule_unreadable",
+      "The car's charge_schedule_data was missing or malformed; nothing was sent.",
+      CHARGE_UNREADABLE_HINT,
+    );
+  }
+  const rows = (block as Record<string, unknown>).charge_schedules;
+  if (!Array.isArray(rows)) {
+    throw new LocalRefusal(
+      "charge_schedule_unreadable",
+      "The car's charge_schedules list was missing or malformed; nothing was sent.",
+      CHARGE_UNREADABLE_HINT,
+    );
+  }
+  return rows;
+}
+
+function findScheduleRow(rows: unknown[], id: number): Record<string, unknown> | undefined {
+  for (const row of rows) {
+    if (row && typeof row === "object" && !Array.isArray(row) && scheduleId((row as Record<string, unknown>).id) === id) {
+      return row as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
+async function readChargeScheduleRows(ctx: ToolContext, vin: string): Promise<unknown[]> {
+  const data = await liveOrRefuse(ctx, vin, ["charge_schedule_data"], "charge_schedule_unreadable",
+    "Could not read the car's charge schedules", true, CHARGE_UNREADABLE_HINT);
+  return chargeScheduleRows(data);
+}
+
+function savedEnabledFlag(row: Record<string, unknown>): boolean | undefined {
+  return typeof row.enabled === "boolean" ? row.enabled : undefined;
+}
+
+function incompleteRewriteMessage(row: Record<string, unknown>): string {
+  if (!parseSavedChargeLocation(row)) {
+    return "The saved charge schedule is missing its location, so it cannot be rewritten; nothing was sent.";
+  }
+  return "The saved charge schedule is missing fields needed to rewrite it; nothing was sent.";
+}
+
+async function loadSavedChargeLocation(ctx: ToolContext, vin: string, id: number): Promise<SavedChargeLocation> {
+  const rows = await readChargeScheduleRows(ctx, vin);
+  const row = findScheduleRow(rows, id);
+  const match = row ? parseSavedChargeLocation(row) : undefined;
+  if (!match) {
+    throw new LocalRefusal(
+      row ? "charge_schedule_incomplete" : "charge_schedule_not_found",
+      row
+        ? "The saved charge schedule is missing its location, so it cannot be updated without lat and lon; nothing was sent."
+        : `No charge schedule with id ${id} is saved in the car; nothing was sent.`,
+      chargeLoadHint("update_location"),
+    );
+  }
+  return match;
+}
+
+async function loadSavedChargeRow(ctx: ToolContext, vin: string, id: number): Promise<Record<string, unknown>> {
+  const rows = await readChargeScheduleRows(ctx, vin);
+  const row = findScheduleRow(rows, id);
+  if (!row) {
+    throw new LocalRefusal(
+      "charge_schedule_not_found",
+      `No charge schedule with id ${id} is saved in the car; nothing was sent.`,
+      chargeLoadHint("rewrite"),
+    );
+  }
+  return row;
+}
+
+function parseRewriteSchedule(row: Record<string, unknown>): SavedChargeSchedule {
+  if (savedDaysAreZero(row.days_of_week)) {
+    throw new LocalRefusal(
+      "charge_schedule_incomplete",
+      "The saved charge schedule has days_of_week 0, which tesla-http-proxy cannot encode (getDays needs a day-name string); nothing was sent.",
+      chargeLoadHint("rewrite"),
+    );
+  }
+  const match = parseSavedChargeSchedule(row);
+  if (!match) {
+    throw new LocalRefusal(
+      "charge_schedule_incomplete",
+      incompleteRewriteMessage(row),
+      chargeLoadHint("rewrite"),
+    );
+  }
+  return match;
+}
+
 /**
  * Gear check for vent (fails closed). "parked" only when drive_state is present and either
  * shift_state === "P", or shift_state is explicitly null AND speed is 0 or null (a parked car
@@ -327,13 +657,13 @@ export function parkCheck(data: unknown): ParkCheck {
 }
 
 /** One live vehicle_data read for a send-time check; any failure refuses (fails closed). */
-async function liveOrRefuse(ctx: ToolContext, vin: string, endpoints: string[], code: string, what: string): Promise<Record<string, unknown>> {
+async function liveOrRefuse(ctx: ToolContext, vin: string, endpoints: string[], code: string, what: string, fresh = false, hint = "Try again in a moment; the check is required before this command."): Promise<Record<string, unknown>> {
   try {
-    return (await ctx.fleet.vehicleDataLive(vin, endpoints)).data;
+    return (await ctx.fleet.vehicleDataLive(vin, endpoints, undefined, fresh ? { fresh: true } : undefined)).data;
   } catch (e) {
     if (e instanceof LocalRefusal) throw e;
     if (e instanceof FleetApiError && e.info.code === "missing_scope") throw e;
-    throw new LocalRefusal(code, `${what}; nothing was sent.`, "Try again in a moment; the check is required before this command.");
+    throw new LocalRefusal(code, `${what}; nothing was sent.`, hint);
   }
 }
 
@@ -679,6 +1009,128 @@ const SPECS: CommandSpec[] = [
     required: ["id"],
     build: (a) => ({ body: { id: int(a.id, "id", 1, Number.MAX_SAFE_INTEGER) } }),
   },
+  {
+    name: "add_charge_schedule", endpoint: "add_charge_schedule", scope: "vehicle_charging_cmds", readBack: "get_schedules",
+    description: "Create or update a location-based charging schedule, like the Tesla app Schedule screen. Needs tesla-http-proxy v0.2.1 or newer (handlers present in v0.4.1) and the vehicle_charging_cmds scope. Required: days_of_week, enabled, start_enabled, end_enabled. At least one of start_enabled or end_enabled must be true. When start_enabled, pass start_time (minutes after midnight, car local) or start (HH:MM, same as get_schedules). When end_enabled, pass end_time or end. lat/lon are required to create; on an update by id they may be omitted, and the saved location is read from the car at send time (get_schedules does not return it; never substitute the car's current position). Optional: one_time, id (omit to create; pass an existing id from get_schedules to update), name. Updating by id REPLACES days, times, enabled and one_time: pass those fields again; pass one_time explicitly (omitted = false). Setting enabled false only causes charging to start on plug-in if no other schedule at that location is still enabled. The stock tesla-http-proxy drops name on write. To turn a saved schedule off or back on without re-entering its settings, use set_charge_schedule_enabled. Previews and dry-runs never echo coordinates. Only when the person asks to set or change a schedule now — never from a routine, geofence or an agent's own plan.",
+    properties: {
+      days_of_week: {
+        description: 'Days the schedule runs: "All", "Weekdays", a comma-separated list (e.g. "Mon,Wed" or "Weekdays,Sat"), a list of day names as get_schedules returns in `days`, or the bitmask integer from get_schedules `days_of_week` (Sun=1 … Sat=64). Tokens are combined.',
+        oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "integer", minimum: 1, maximum: 127 }],
+      },
+      enabled: { type: "boolean", description: "Whether the schedule is considered for execution. false starts charging on plug-in at that location only if no other schedule there is still enabled." },
+      start_enabled: { type: "boolean", description: "Whether charging should wait until the start time. At least one of start_enabled or end_enabled must be true." },
+      end_enabled: { type: "boolean", description: "Whether charging should stop at the end time. At least one of start_enabled or end_enabled must be true." },
+      start_time: { type: "integer", minimum: MIN_SCHEDULE_MINUTES, maximum: MAX_SCHEDULE_MINUTES, description: "Start time as minutes after midnight (0–1439, car local). Pass this or start, not both. Required when start_enabled is true." },
+      start: { type: "string", description: "Start time as HH:MM (car local), matching get_schedules. Pass this or start_time, not both." },
+      end_time: { type: "integer", minimum: MIN_SCHEDULE_MINUTES, maximum: MAX_SCHEDULE_MINUTES, description: "End time as minutes after midnight (0–1439, car local). Pass this or end, not both. Required when end_enabled is true." },
+      end: { type: "string", description: "End time as HH:MM (car local), matching get_schedules. Pass this or end_time, not both." },
+      lat: { type: "number", minimum: -90, maximum: 90, description: "Latitude of the schedule location. Required to create. On an update by id, omit lat and lon to keep the saved location (read from the car at send time). Not echoed in previews or dry-runs." },
+      lon: { type: "number", minimum: -180, maximum: 180, description: "Longitude of the schedule location. Required to create. On an update by id, omit with lat to keep the saved location. Not echoed in previews or dry-runs." },
+      one_time: { type: "boolean", description: "When true, run once then clear. Omitted = false, also on an update by id, so pass it explicitly when updating a one-time schedule." },
+      id: { type: "integer", minimum: 1, description: "Existing schedule id from get_schedules to update (replaces days, times, enabled and one_time). Omit to create (the proxy assigns an id)." },
+      name: { type: "string", minLength: 1, maxLength: MAX_SCHEDULE_NAME_LENGTH, description: "Optional display name, no control characters. The stock tesla-http-proxy drops it (never sets the schedule name); only a proxy that reads name forwards it." },
+    },
+    required: ["days_of_week", "enabled", "start_enabled", "end_enabled"],
+    extraChecks: ["on an update by id without lat/lon: one fresh live charge_schedule_data read for the saved location (never returned)"],
+    notes: [
+      "days_of_week is sent as a string the stock tesla-http-proxy getDays parser accepts (All, Weekdays, or comma-joined day names; Tue/Thu become Tues/Thurs).",
+      "Times are always sent as start_time / end_time in minutes; start / end HH:MM are converted locally.",
+      "At least one of start_enabled or end_enabled must be true.",
+      "Create requires lat/lon. Update by id may omit them so the saved location is kept without putting it in get_schedules or in this tool's output.",
+      "enabled false starts charging on plug-in only if no other schedule at that location is still enabled.",
+      "Update by id replaces days, times, enabled and one_time: pass those again; one_time omitted = false.",
+      "Optional name is validated and forwarded; the stock tesla-http-proxy drops it on write.",
+      "To disable or re-enable without re-entering days, times or location, use set_charge_schedule_enabled.",
+      "Needs tesla-http-proxy v0.2.1 or newer (teslamotors/vehicle-command PR #305; included in v0.4.1) and vehicle_charging_cmds.",
+    ],
+    build: (a) => buildAddChargeSchedule(a),
+    sendPlan: async (_a, vin, ctx, built) => {
+      const body = built.steps[0].body;
+      if (typeof body.lat === "number" && typeof body.lon === "number") return built;
+      const id = body.id;
+      if (typeof id !== "number") {
+        throw new LocalRefusal("invalid_arguments", "lat and lon are required when creating a charge schedule; nothing was sent.");
+      }
+      const saved = await loadSavedChargeLocation(ctx, vin, id);
+      const next: Record<string, unknown> = { ...body, lat: saved.lat, lon: saved.lon };
+      if (next.name === undefined && saved.name !== undefined) next.name = saved.name;
+      return { ...built, steps: [{ endpoint: "add_charge_schedule", body: next }] };
+    },
+  },
+  {
+    name: "set_charge_schedule_enabled", endpoint: "add_charge_schedule", scope: "vehicle_charging_cmds", readBack: "get_schedules",
+    description: "Enable or disable an existing location-based charging schedule by id (from get_schedules). Disable so the car charges as soon as it is plugged in at that location, but only if no other schedule at that location is still enabled; enable to restore scheduled charging. The saved location, days, time window, one_time flag and name are read from the car and written back unchanged; they are not returned, and get_schedules still omits locations. If the schedule is already in the requested enabled state, nothing is sent. The stock tesla-http-proxy drops name on write. Needs tesla-http-proxy v0.2.1 or newer (present in v0.4.1) and the vehicle_charging_cmds scope. Only when the person asks to change charging now — never from a routine, geofence or an agent's own plan.",
+    properties: {
+      id: { type: "integer", minimum: 1, description: "Schedule id from get_schedules chargeSchedules[].id." },
+      enabled: { type: "boolean", description: "true = scheduled charging; false = charge as soon as the car is plugged in at that location, only if no other schedule there is still enabled." },
+    },
+    required: ["id", "enabled"],
+    extraChecks: ["one fresh live charge_schedule_data read: saved location, days and time window (locations never returned)"],
+    notes: [
+      "Sends add_charge_schedule with the saved schedule rewritten and only enabled changed.",
+      "The owner does not re-enter location, days or the time window. Those values are read from the car at send time and never echoed.",
+      "If the saved schedule is already in the requested enabled state, the rewrite is skipped.",
+      "Disabling one schedule starts charging on plug-in only if no other schedule at that location is still enabled.",
+      "The stock tesla-http-proxy drops name on write.",
+      "Needs tesla-http-proxy v0.2.1 or newer (included in v0.4.1) and vehicle_charging_cmds.",
+    ],
+    build: (a) => {
+      const id = int(a.id, "id", 1, Number.MAX_SAFE_INTEGER);
+      const enabled = bool(a.enabled, "enabled");
+      return {
+        body: { id, enabled },
+        preview: {
+          body: {
+            id,
+            enabled,
+            lat: COORD_FROM_CAR,
+            lon: COORD_FROM_CAR,
+            days_of_week: "[saved days, read at send time]",
+            start_enabled: "[saved start_enabled, read at send time]",
+            end_enabled: "[saved end_enabled, read at send time]",
+            start_time: "[saved start, read at send time]",
+            end_time: "[saved end, read at send time]",
+            one_time: "[saved one_time, read at send time]",
+            name: "[saved name, read at send time]",
+          },
+        },
+      };
+    },
+    sendPlan: async (a, vin, ctx) => {
+      const id = int(a.id, "id", 1, Number.MAX_SAFE_INTEGER);
+      const enabled = bool(a.enabled, "enabled");
+      const row = await loadSavedChargeRow(ctx, vin, id);
+      if (savedEnabledFlag(row) === enabled) {
+        return {
+          steps: [],
+          skipSend: {
+            ok: true,
+            sent: false,
+            noop: true,
+            command: "set_charge_schedule_enabled",
+            vinLast4: vin.slice(-4),
+            id,
+            enabled,
+            message: enabled
+              ? "The charge schedule is already enabled; nothing was sent."
+              : "The charge schedule is already disabled; nothing was sent.",
+          },
+        };
+      }
+      const saved = parseRewriteSchedule(row);
+      const body = chargeScheduleBody(saved, enabled);
+      return { steps: [{ endpoint: "add_charge_schedule", body }] };
+    },
+  },
+  {
+    name: "remove_charge_schedule", endpoint: "remove_charge_schedule", scope: "vehicle_charging_cmds", readBack: "get_schedules",
+    description: "Remove a location-based charging schedule by id (from get_schedules). Needs tesla-http-proxy v0.2.1 or newer (present in v0.4.1) and the vehicle_charging_cmds scope. Only when the person asks to remove a schedule now — never from a routine or an agent's own plan.",
+    properties: {
+      id: { type: "integer", minimum: 1, description: "Schedule id from get_schedules chargeSchedules[].id." },
+    },
+    required: ["id"],
+    build: (a) => ({ body: { id: int(a.id, "id", 1, Number.MAX_SAFE_INTEGER) } }),
+  },
 ];
 
 /** VIN without any network call (for dry-runs). */
@@ -886,7 +1338,9 @@ export async function runVehicle(args: ToolArgs, ctx: ToolContext, o: SendOpts):
   if (fs.paired === false) {
     throw new LocalRefusal("virtual_key_missing", "This app's virtual key is not paired with the vehicle; nothing was sent.", pairingHint(ctx));
   }
-  const { steps } = await o.plan(vin, ctx);
+  const planned = await o.plan(vin, ctx);
+  if (planned.skipSend) return planned.skipSend;
+  const { steps } = planned;
   const done: Array<Record<string, unknown>> = [];
   const multi = steps.length > 1;
   for (const s of steps) {
